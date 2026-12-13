@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const testDataDir = mkdtempSync(join(tmpdir(), 'bidwatch-e2e-'));
+// The default port can be busy on shared machines; override with E2E_PORT.
+const port = Number(process.env.E2E_PORT ?? 3100);
 
 export default defineConfig({
   testDir: './tests',
@@ -11,7 +13,7 @@ export default defineConfig({
   workers: 1,
   timeout: 30_000,
   use: {
-    baseURL: 'http://127.0.0.1:3100',
+    baseURL: `http://127.0.0.1:${port}`,
     headless: true,
     launchOptions: { executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] },
     screenshot: 'only-on-failure',
@@ -19,10 +21,10 @@ export default defineConfig({
   },
   webServer: {
     command: 'npm start',
-    port: 3100,
+    port,
     reuseExistingServer: false,
     env: {
-      PORT: '3100', DATA_PATH: join(testDataDir, 'test.sqlite'), TRUST_PROXY_AUTH: 'true',
+      PORT: String(port), DATA_PATH: join(testDataDir, 'test.sqlite'), TRUST_PROXY_AUTH: 'true',
       SMTP_HOST: '', SMTP_FROM: '', SMTP_USER: '', SMTP_PASSWORD: '',
       APP_USERNAME: '', APP_PASSWORD: '',
     },

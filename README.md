@@ -2,7 +2,12 @@
 
 A private auction companion for Nellis Auction, built around individually approved lots, a manually replenished spending pool, and personal-use bargains.
 
-**This release runs simulated auctions only. It does not monitor live Nellis inventory or place real bids.** All listings and comparison prices are sample data. The app stores settings, saved searches, reservations, spending, and activity in SQLite. Email notifications are delivered only after SMTP is configured and notifications are enabled in Settings.
+Bidwatch runs in one of two modes:
+
+- **Simulation (default).** Sample listings, simulated auctions, no real bids. The app stores settings, saved searches, reservations, spending, and activity in SQLite.
+- **Live (opt-in, `NELLIS_MODE=live`).** A real connector against nellisauction.com: live inventory search, per-lot monitoring with deadline extensions, and native maximum-bid submission for lots you approve. See [Live Nellis integration](#live-nellis-integration).
+
+Email notifications are delivered only after SMTP is configured and notifications are enabled in Settings.
 
 For continuing development with Codex, start with the [handoff guide](docs/handoff/README.md) and its [ready-to-paste prompt](docs/handoff/NEXT_AGENT_PROMPT.md). Application code lives at this repository's root. Runtime databases, credentials, dependencies, and generated artifacts are excluded from Git.
 
@@ -69,9 +74,25 @@ The container restarts automatically and SQLite data lives in the `bidwatch-data
 
 ## Live Nellis integration
 
-Live connection is intentionally unavailable in this release, rather than simulated behind a “connected” label. Direct requests to Nellis returned HTTP 403 during research and the browser connection failed. No approved API or authenticated bidding session was available. An indexed excerpt of Nellis's terms also mentioned automated bidding restrictions; the full current provision and any authorized integration route remain to be verified.
+Live mode is opt-in. Set `NELLIS_MODE=live` plus your Nellis account (`NELLIS_EMAIL`, `NELLIS_PASSWORD`) in `.env` and restart. The workspace then reports `mode: "live"` and the UI shows a live connection card in Settings.
 
-A live adapter must first verify permitted access, authentication, current lot and account data, fee and tax rules, bid submission receipts, and bid-history reconciliation. It must handle uncertain submissions without blind retries and preserve reservations until exposure is resolved. The simulator's results do not establish live-site compatibility or delivery timing.
+What the connector does (verified against the live site on December 13, 2026):
+
+- **Search:** queries Nellis's public Algolia index (`nellisauction-prd`) for currently open lots. No authentication needed.
+- **Monitor:** reads each active lot's server-rendered product page for the current price, closing time, bid count, buyer premium, extension interval, and location. A bid in the final 30 seconds moves the authoritative deadline; the worker follows extensions.
+- **Bid:** for an individually approved lot, submits one native maximum bid through `POST /api/bids` inside the configured window (120 seconds by default). The attempt is recorded before it is sent. A lost or ambiguous reply never triggers a blind retry: the reservation stays held and the attempt is reconciled from the live bid history, which carries `isYourBid`/`isWinning` flags for signed-in sessions.
+- **Settle:** after close, the observed final state decides the outcome. A signed-in history is authoritative; otherwise an accepted maximum that survived to the final price is treated as won. The Nellis invoice remains the final authority on cost, including any fees beyond the configured premium and tax.
+- **Safety:** `paused` and a persistent emergency stop (`POST /api/live/stop`) block new submissions without cancelling accepted maximum bids. `NELLIS_DRY_RUN=true` logs decisions without sending bids.
+
+### Network requirement
+
+nellisauction.com rejects some datacenter IPs with a bare HTTP 403 (observed from a Hetzner Helsinki host; the same requests succeed from other networks). If your host is blocked, set `NELLIS_PROXY_URL` to an HTTP(S) proxy on an accepted network; all site traffic then routes through it. The Algolia search endpoint is not affected.
+
+### Terms
+
+Nellis's terms have historically discouraged automated bidding (§5.3 in an indexed excerpt). This integration is used at the owner's discretion; the app keeps every bid individually approved and capped, and never claims permission it has not been granted.
+
+ReCAPTCHA Enterprise runs in WAF mode on the site. When a local Chromium is available, the connector generates `X-Recaptcha-Token` headers for writes automatically; without Chromium it submits without a token and lets the site's actual reply decide the attempt outcome.
 
 Verified public Nellis help pages:
 

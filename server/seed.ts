@@ -19,5 +19,7 @@ export function demoListings(now: number): Listing[] {
     itemUrl: null,
     status: 'open',
     isDemo: true,
+    productId: null,
+    live: null,
   }));
 }
