@@ -336,8 +336,9 @@ export class RecaptchaTokenFactory {
       });
       await page.goto('https://www.nellisauction.com/', { timeout: 30_000 });
       return { page, siteKey };
-    } catch {
+    } catch (error) {
       this.failures += 1;
+      if (process.env.NELLIS_DEBUG_RECAPTCHA) console.error(`Bidwatch reCAPTCHA browser unavailable: ${(error as Error).message}`);
       await this.close().catch(() => undefined);
       return null;
     }
@@ -350,16 +351,21 @@ export class RecaptchaTokenFactory {
     const session = await this.pagePromise;
     if (!session) return null;
     try {
-      const token = await session.page.evaluate(({ siteKey, actionName }: { siteKey: string; actionName: string }) => new Promise<string>((resolve, reject) => {
-        const deadline = Date.now() + 20_000;
+      // A string body avoids bundler-injected helpers (e.g. tsx's __name) that do not
+      // exist inside the browser context.
+      const script = `new Promise((resolve, reject) => {
+        const siteKey = ${JSON.stringify(session.siteKey)};
+        const actionName = ${JSON.stringify(action)};
+        const deadline = Date.now() + 20000;
         const poll = () => {
-          const enterprise = (window as unknown as { grecaptcha?: { enterprise?: { execute: (key: string, opts: { action: string }) => Promise<string> } } }).grecaptcha?.enterprise;
+          const enterprise = window.grecaptcha && window.grecaptcha.enterprise;
           if (enterprise) { enterprise.execute(siteKey, { action: actionName }).then(resolve).catch(reject); return; }
           if (Date.now() > deadline) { reject(new Error('reCAPTCHA SDK did not load')); return; }
           setTimeout(poll, 250);
         };
         poll();
-      }), { siteKey: session.siteKey, actionName: action });
+      })`;
+      const token = await session.page.evaluate(script) as string;
       this.cache = { token, expiresAt: Date.now() + 100_000 };
       return token;
     } catch {
