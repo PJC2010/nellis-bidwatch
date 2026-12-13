@@ -1,0 +1,9 @@
+Continue development of Bidwatch in this repository. Start by reading README.md, AGENTS.md, docs/handoff/README.md, docs/handoff/HANDOFF.md, docs/handoff/CONTEXT_AND_DECISIONS.md, docs/handoff/LOCAL_SETUP.md, and CONTRACT.md. Preserve the existing implementation and financial protections.
+
+My goal is a private, always-on Nellis Auction app that monitors listings, emails me about matches, recommends personal-use bargains, and automatically bids on individually approved items within per-item and shared budgets. The priority is bidding during the final couple of minutes. Budgets include fees and taxes. The shared pool is fixed and manually replenished; it never resets daily or weekly. I choose pickup locations in the app. Do not ask me to choose these preferences again.
+
+The existing app is a tested simulator, not a live Nellis integration. SMTP and permanent hosting are also unconfigured. First get it running on my computer, addressing the documented platform-specific launch/browser-test setup as needed. Then investigate current supported Nellis access, full automation terms, authentication, live listings, native maximum bidding, confirmation, and outcome reconciliation. Prior Cloud requests returned 403; no approved API or Nellis login session was available.
+
+Keep simulation labels until live capabilities are verified. Preserve integer-cent all-in caps, atomic shared-budget reservations, no automatic cap increases, and held exposure for uncertain submissions. Pausing does not cancel an accepted proxy bid. Do not place real bids merely to test the project; actual items and limits must come from my current app choices.
+
+Proceed with reversible development and checks. Report concrete blockers, validation, and remaining work accurately; do not represent simulation as completion of the real-bidding objective.

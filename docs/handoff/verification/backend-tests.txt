@@ -1,0 +1,28 @@
+
+> nellis-bidwatch@0.1.0 test
+> tsx --test server/*.test.ts
+
+✔ API enforces private auth, JSON writes, and same-origin changes (85.842741ms)
+✔ fees and tax use conservative rounding in cents (0.714077ms)
+✔ caps hold at fractional tax and dollar boundaries (0.29855ms)
+✔ money validation rejects fractional, negative, string and overflowing values (0.305031ms)
+✔ independent database connections cannot overcommit the shared pool (15.622573ms)
+✔ approval requires pickup and tax setup and holds tax constant while reserved (2.733446ms)
+✔ removing pickup permission disarms only bids that have not been submitted (2.360393ms)
+✔ paused accepted proxy wins an equal-maximum tie and settles exactly once (3.274202ms)
+✔ outbid submitted maximum keeps its reservation until a confirmed simulated loss (2.872386ms)
+✔ late competing bids extend the authoritative deadline and keep liability active (2.047631ms)
+✔ pause prevents new submissions and releases unsubmitted reservations at auction end (1.807728ms)
+✔ restart preserves accepted maximum, reservation, and pause without submitting again (14.422512ms)
+✔ uncertain submissions retain liability through closing and cannot be reset or removed (2.958686ms)
+✔ saved searches deduplicate alerts and never arm lots or claim unconfigured email delivery (1.612324ms)
+✔ email status reports failure separately from SMTP acceptance without retrying uncertain delivery (2.363938ms)
+✔ simulation reset blocks outstanding commitments and preserves funding, spending and preferences (3.142603ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 441.644753

@@ -1,0 +1,13 @@
+
+> nellis-bidwatch@0.1.0 build
+> vite build && tsc --noEmit
+
+vite v6.4.6 building for production...
+transforming...
+✓ 1579 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.86 kB │ gzip:  0.53 kB
+dist/assets/index-CiCGbAWF.css   48.94 kB │ gzip: 10.52 kB
+dist/assets/index-zKTi9RQB.js   279.86 kB │ gzip: 84.36 kB
+✓ built in 1.94s

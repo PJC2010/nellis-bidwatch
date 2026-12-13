@@ -1,0 +1,21 @@
+services:
+  bidwatch:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATA_PATH: /app/data/bidwatch.sqlite
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - bidwatch-data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "const net=require('node:net');const s=net.connect(3000,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),2000)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  bidwatch-data:

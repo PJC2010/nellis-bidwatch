@@ -1,0 +1,54 @@
+{
+  "node": "v24.22.3",
+  "npm": "11.19.1",
+  "platform": "Linux, Chromium /usr/bin/chromium",
+  "workingDirectory": "project/ in independent export staging copy",
+  "commands": [
+    {
+      "name": "install",
+      "command": [
+        "npm",
+        "ci"
+      ],
+      "exitCode": 0,
+      "startedAt": "2026-12-12T03:56:11.942796+00:00",
+      "finishedAt": "2026-12-12T03:56:15.084059+00:00",
+      "log": "verification/install.txt"
+    },
+    {
+      "name": "backend-tests",
+      "command": [
+        "npm",
+        "test"
+      ],
+      "exitCode": 0,
+      "startedAt": "2026-12-12T03:56:15.084169+00:00",
+      "finishedAt": "2026-12-12T03:56:15.738541+00:00",
+      "log": "verification/backend-tests.txt"
+    },
+    {
+      "name": "build",
+      "command": [
+        "npm",
+        "run",
+        "build"
+      ],
+      "exitCode": 0,
+      "startedAt": "2026-12-12T03:56:15.738602+00:00",
+      "finishedAt": "2026-12-12T03:56:20.114092+00:00",
+      "log": "verification/build.txt"
+    },
+    {
+      "name": "end-to-end-tests",
+      "command": [
+        "npm",
+        "run",
+        "test:e2e"
+      ],
+      "exitCode": 0,
+      "startedAt": "2026-12-12T03:56:20.114204+00:00",
+      "finishedAt": "2026-12-12T03:56:26.566674+00:00",
+      "log": "verification/end-to-end-tests.txt"
+    }
+  ]
+}
