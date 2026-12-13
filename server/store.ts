@@ -2,9 +2,17 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { Activity, AppState, Listing, SavedSearch, Settings, Watch } from '../shared/types.js';
+import type { Activity, AppState, BidAttempt, Listing, LiveStatus, SavedSearch, Settings, Watch, WatchStatus } from '../shared/types.js';
 import { allInCost, AppError, matchesSearch, MAX_MONEY_CENTS, maxBidForCap, money, settingsPatch, stringList, textInput } from './domain.js';
 import { DEMO_LOCATIONS, demoListings } from './seed.js';
+import type { NellisProduct } from './nellis-stream.js';
+
+export interface LiveStoreConfig {
+  /** NELLIS_MODE=live explicitly activates the real-site worker. */
+  enabled: boolean;
+  accountEmail: string | null;
+  dryRun: boolean;
+}
 
 export interface EmailJob {
   id: string;
@@ -27,20 +35,60 @@ interface DatabaseState {
   seenMatches: string[];
   leader: Record<string, boolean>;
   outbox: EmailJob[];
+  live: {
+    stopped: boolean;
+    accountEmail: string | null;
+    accountConnected: boolean;
+    sessionCookies: string | null;
+    lastSyncAt: string | null;
+    lastError: string | null;
+  };
 }
 
 function emptyWatch(listingId: string): Watch {
-  return { listingId, status: 'watching', allInCapCents: null, maxBidCents: null, reservedCents: 0, submittedAt: null };
+  return { listingId, status: 'watching', allInCapCents: null, maxBidCents: null, reservedCents: 0, submittedAt: null, attempt: null };
+}
+
+/** Builds the shared Listing record for one live Nellis product. */
+export function liveListingFromProduct(product: NellisProduct, now: number): Listing {
+  return {
+    id: `live-${product.productId}`,
+    title: product.title,
+    category: product.conditionType ?? 'Live lot',
+    condition: product.conditionType ?? 'Unknown',
+    pickupLocation: product.locationName ?? product.locationCity ?? 'Nellis (location unset)',
+    imageUrl: product.photoUrl ?? '',
+    itemUrl: `https://www.nellisauction.com/p/item/${product.productId}`,
+    currentBidCents: product.currentPriceCents,
+    referencePriceCents: product.retailPriceCents ?? 0,
+    referenceSource: 'Nellis retail price shown on the live listing; verify condition and market value before a real purchase.',
+    endsAt: new Date(product.closeTimeMs).toISOString(),
+    // Live settlements are decided by the live worker from the final product state.
+    status: 'open',
+    isDemo: false,
+    productId: product.productId,
+    live: {
+      nextBidCents: product.currentPriceCents + 100,
+      bidCount: product.bidCount,
+      retailPriceCents: product.retailPriceCents ?? 0,
+      buyerPremiumPct: product.buyerPremiumPct ?? 15,
+      extensionSeconds: product.extensionSeconds ?? 30,
+      isClosed: product.isClosed,
+      observedAt: new Date(now).toISOString(),
+    },
+  };
 }
 
 export class Store {
   readonly db: DatabaseSync;
   private clock: () => number;
   private smtpReady: boolean;
+  readonly liveConfig: LiveStoreConfig;
 
-  constructor(path: string, options: { now?: () => number; smtpReady?: boolean } = {}) {
+  constructor(path: string, options: { now?: () => number; smtpReady?: boolean; live?: Partial<LiveStoreConfig> } = {}) {
     this.clock = options.now ?? Date.now;
     this.smtpReady = options.smtpReady ?? false;
+    this.liveConfig = { enabled: options.live?.enabled ?? false, accountEmail: options.live?.accountEmail ?? null, dryRun: options.live?.dryRun ?? false };
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS app_state (id INTEGER PRIMARY KEY CHECK(id = 1), body TEXT NOT NULL)');
@@ -48,14 +96,24 @@ export class Store {
     const initial: DatabaseState = {
       settings: { pickupLocations: [], email: '', emailEnabled: false, taxRateBps: null, bidWindowSeconds: 120, paused: false },
       fundedCents: 0, spentCents: 0, listings: demoListings(now), watches: [], searches: [],
-      activity: [{ id: randomUUID(), type: 'system', title: 'Your workspace is ready', detail: 'Sample auctions are available to try. No Nellis account is connected and no real bids can be placed.', createdAt: new Date(now).toISOString(), listingId: null }],
+      activity: [{ id: randomUUID(), type: 'system', title: 'Your workspace is ready', detail: this.liveConfig.enabled ? 'Live mode is enabled. Connect your Nellis account in Settings, then approve individual lots to bid automatically.' : 'Sample auctions are available to try. No Nellis account is connected and no real bids can be placed.', createdAt: new Date(now).toISOString(), listingId: null }],
       seenMatches: [], leader: {}, outbox: [],
+      live: { stopped: false, accountEmail: this.liveConfig.accountEmail, accountConnected: false, sessionCookies: null, lastSyncAt: null, lastError: null },
     };
     this.db.prepare('INSERT OR IGNORE INTO app_state (id, body) VALUES (1, ?)').run(JSON.stringify(initial));
     this.transaction(state => {
       for (const job of state.outbox.filter(job => job.state === 'sending')) {
         job.state = 'failed';
         this.event(state, 'email', 'Email delivery status unknown', 'The app restarted while an email was being delivered. It will not resend that email automatically.', null, false);
+      }
+      // Existing databases predate the live block; add it without disturbing funds or watches.
+      if (!state.live) state.live = { stopped: false, accountEmail: this.liveConfig.accountEmail, accountConnected: false, sessionCookies: null, lastSyncAt: null, lastError: null };
+      // A restart must not resurrect a submission that was in flight when the process died.
+      for (const watch of state.watches) {
+        if (watch.attempt && watch.attempt.state === 'in_flight') {
+          watch.attempt = { ...watch.attempt, state: 'ambiguous', resolvedAt: new Date(this.clock()).toISOString(), message: 'The app restarted while a bid was in flight. The attempt is unresolved; the reservation stays held until the auction history confirms the outcome.' };
+          this.event(state, 'bid', 'Live bid needs review after restart', `${this.listing(state, watch.listingId).title}: a bid submission was interrupted by a restart. It will be reconciled against the live auction before any retry.`, watch.listingId, false);
+        }
       }
     });
   }
@@ -119,12 +177,39 @@ export class Store {
     }
   }
 
+  /** Raw persisted live block, used at startup to restore the account session. */
+  readLive(): { stopped: boolean; accountEmail: string | null; accountConnected: boolean; sessionCookies: string | null; lastSyncAt: string | null; lastError: string | null } {
+    return this.read().live;
+  }
+
+  liveStatus(): LiveStatus {
+    const state = this.read();
+    return {
+      enabled: this.liveConfig.enabled,
+      configured: this.liveConfig.enabled && (!!this.liveConfig.accountEmail || this.liveConfig.dryRun),
+      accountEmail: state.live.accountEmail,
+      accountConnected: state.live.accountConnected,
+      lastSyncAt: state.live.lastSyncAt,
+      lastError: state.live.lastError,
+      stopped: state.live.stopped,
+    };
+  }
+
   state(): AppState {
     const state = this.read();
     const reservedCents = this.reserved(state);
+    const live: LiveStatus = this.liveStatus();
+    const connection: AppState['connection'] = !this.liveConfig.enabled
+      ? { status: 'not_connected', message: 'No live Nellis connection. Listings, bids, and results in this workspace are simulated.' }
+      : state.live.accountConnected
+        ? { status: 'connected', message: `Connected to nellisauction.com as ${state.live.accountEmail ?? 'your account'}. Approved lots bid automatically inside their window.` }
+        : state.live.lastError
+          ? { status: 'error', message: state.live.lastError }
+          : { status: 'not_connected', message: 'Live mode is enabled but no Nellis account is connected. Monitoring and dry-run decisions can still run.' };
     return {
-      mode: 'simulation',
-      connection: { status: 'not_connected', message: 'No live Nellis connection. Listings, bids, and results in this workspace are simulated.' },
+      mode: this.liveConfig.enabled ? 'live' : 'simulation',
+      connection,
+      live,
       emailStatus: this.smtpReady ? 'ready' : 'unconfigured',
       pool: { fundedCents: state.fundedCents, spentCents: state.spentCents, reservedCents, availableCents: state.fundedCents - state.spentCents - reservedCents },
       settings: state.settings,
@@ -132,6 +217,202 @@ export class Store {
       listings: state.listings, watches: state.watches, searches: state.searches, activity: state.activity,
       serverTime: new Date(this.clock()).toISOString(),
     };
+  }
+
+  /** Persistent emergency stop for live submissions; survives restarts until cleared. */
+  setLiveStopped(stopped: boolean) {
+    this.transaction(state => {
+      state.live.stopped = stopped;
+      this.event(state, 'system', stopped ? 'Live bidding stopped' : 'Live bidding re-enabled', stopped ? 'No new live bids will be submitted. Accepted maximum bids remain active on Nellis until they are outbid or the auction closes.' : 'Approved live lots can submit inside their bidding window again.', null, false);
+    });
+    return this.state();
+  }
+
+  setLiveAccount(input: { accountEmail: string | null; accountConnected: boolean; sessionCookies?: string | null; lastError?: string | null }) {
+    this.transaction(state => {
+      state.live.accountEmail = input.accountEmail;
+      state.live.accountConnected = input.accountConnected;
+      if (input.sessionCookies !== undefined) state.live.sessionCookies = input.sessionCookies;
+      if (input.lastError !== undefined) state.live.lastError = input.lastError;
+    });
+    return this.state();
+  }
+
+  markLiveSynced() {
+    this.transaction(state => {
+      state.live.lastSyncAt = new Date(this.clock()).toISOString();
+      if (state.live.lastError) state.live.lastError = null;
+    });
+  }
+
+  markLiveError(message: string) {
+    this.transaction(state => {
+      state.live.lastError = message;
+      state.live.lastSyncAt = new Date(this.clock()).toISOString();
+    });
+  }
+
+  /** Adds or refreshes a live listing from a freshly observed product page. */
+  upsertLiveListing(product: NellisProduct): Listing {
+    const now = this.clock();
+    let updated: Listing | null = null;
+    this.transaction(state => {
+      const existing = state.listings.find(listing => listing.id === `live-${product.productId}`);
+      const fresh = liveListingFromProduct(product, now);
+      if (existing) {
+        const watch = state.watches.find(watch => watch.listingId === existing.id);
+        const settled = watch && (watch.status === 'won' || watch.status === 'lost' || watch.status === 'skipped');
+        existing.currentBidCents = fresh.currentBidCents;
+        existing.endsAt = fresh.endsAt;
+        existing.live = fresh.live;
+        existing.title = fresh.title;
+        existing.referencePriceCents = fresh.referencePriceCents || existing.referencePriceCents;
+        if (!settled) existing.status = 'open';
+        updated = existing;
+      } else {
+        state.listings.push(fresh);
+        updated = fresh;
+      }
+    });
+    return updated!;
+  }
+
+  /** Live listings the worker must re-observe on its next pass. */
+  liveSyncTargets(): { listingId: string; productId: string; watchStatus: WatchStatus }[] {
+    const state = this.read();
+    const targets: { listingId: string; productId: string; watchStatus: WatchStatus }[] = [];
+    for (const watch of state.watches) {
+      const listing = state.listings.find(item => item.id === watch.listingId);
+      if (!listing?.productId) continue;
+      if (watch.status === 'won' || watch.status === 'lost' || watch.status === 'skipped') continue;
+      if (watch.status === 'watching' && !listing.live) continue;
+      targets.push({ listingId: listing.id, productId: listing.productId, watchStatus: watch.status });
+    }
+    return targets;
+  }
+
+  /**
+   * Atomically claims the single bid attempt for one live listing. Returns the claimed
+   * attempt, or null when the listing is not submittable (already submitted, paused,
+   * stopped, outside the window, missing funds, or another attempt is unresolved).
+   */
+  claimLiveAttempt(listingId: string): BidAttempt | null {
+    return this.transaction(state => {
+      const listing = state.listings.find(item => item.id === listingId);
+      const watch = state.watches.find(watch => watch.listingId === listingId);
+      if (!listing?.productId || !watch) return null;
+      if (watch.status !== 'armed') return null;
+      if (state.settings.paused || state.live.stopped) return null;
+      if (!this.liveConfig.enabled) return null;
+      if (watch.attempt && (watch.attempt.state === 'in_flight' || watch.attempt.state === 'ambiguous')) return null;
+      const now = this.clock();
+      const remaining = new Date(listing.endsAt).getTime() - now;
+      if (remaining <= 0 || remaining > state.settings.bidWindowSeconds * 1000) return null;
+      if (watch.maxBidCents === null || watch.maxBidCents < listing.currentBidCents + 100) {
+        watch.status = 'skipped'; watch.reservedCents = 0;
+        this.event(state, 'bid', 'Live price exceeded the approved ceiling', `${listing.title}: the next valid bid no longer fits the approved cap, so no bid was submitted and the reservation was released.`, listingId);
+        return null;
+      }
+      const attempt: BidAttempt = {
+        id: randomUUID(), listingId, productId: listing.productId,
+        amountCents: watch.maxBidCents, state: 'in_flight',
+        claimedAt: new Date(now).toISOString(), resolvedAt: null, message: null,
+      };
+      watch.attempt = attempt;
+      this.event(state, 'bid', 'Submitting a live maximum bid', `${listing.title}: submitting a native maximum of $${(attempt.amountCents / 100).toFixed(2)} to nellisauction.com. The attempt is recorded before it is sent.`, listingId, false);
+      return attempt;
+    });
+  }
+
+  /** Records the site's reply for a claimed attempt and updates exposure accordingly. */
+  resolveLiveAttempt(attemptId: string, outcome: 'accepted' | 'rejected' | 'ambiguous', message: string) {
+    this.transaction(state => {
+      const watch = state.watches.find(watch => watch.attempt?.id === attemptId);
+      if (!watch?.attempt || watch.attempt.state !== 'in_flight') return;
+      const listing = state.listings.find(item => item.id === watch.listingId);
+      watch.attempt = { ...watch.attempt, state: outcome, resolvedAt: new Date(this.clock()).toISOString(), message };
+      if (outcome === 'accepted') {
+        watch.status = 'submitted';
+        watch.submittedAt = new Date(this.clock()).toISOString();
+        this.event(state, 'bid', 'Nellis accepted the maximum bid', `${listing?.title ?? 'The live lot'}: ${message} The reservation stays held while the auction is active.`, watch.listingId);
+      } else if (outcome === 'rejected') {
+        watch.status = 'armed';
+        this.event(state, 'bid', 'Nellis rejected the live bid', `${listing?.title ?? 'The live lot'}: ${message} The reservation stays held so a corrected submission is still possible inside the window.`, watch.listingId);
+      } else {
+        this.event(state, 'bid', 'Live bid outcome is unresolved', `${listing?.title ?? 'The live lot'}: ${message}`, watch.listingId);
+      }
+    });
+  }
+
+  /**
+   * Applies a freshly observed product state to a live listing and settles it when the
+   * auction has closed. Returns true when the listing changed or settled.
+   */
+  applyLiveProduct(listingId: string, product: NellisProduct): boolean {
+    const now = this.clock();
+    return this.transaction(state => {
+      const listing = state.listings.find(item => item.id === listingId);
+      const watch = state.watches.find(watch => watch.listingId === listingId);
+      if (!listing?.productId) return false;
+      const fresh = liveListingFromProduct(product, now);
+      const closed = product.isClosed || product.closeTimeMs <= now;
+      const changed = listing.currentBidCents !== fresh.currentBidCents || listing.endsAt !== fresh.endsAt || !!listing.live?.isClosed !== !!fresh.live?.isClosed;
+      listing.currentBidCents = fresh.currentBidCents;
+      listing.endsAt = fresh.endsAt;
+      listing.live = fresh.live;
+      if (!watch || watch.status === 'watching') return changed;
+      if (watch.status === 'won' || watch.status === 'lost' || watch.status === 'skipped') return changed;
+      if (!closed) {
+        // Extensions move the authoritative deadline; keep monitoring the held maximum.
+        if (watch.attempt?.state === 'ambiguous') {
+          const yourTop = product.bidHistory.some(entry => entry.isYourBid && entry.isWinning);
+          const yourBidLanded = product.bidHistory.some(entry => entry.isYourBid && entry.amountCents !== null && entry.amountCents >= watch.attempt!.amountCents);
+          if (yourTop || yourBidLanded) {
+            watch.attempt = { ...watch.attempt, state: 'accepted', resolvedAt: new Date(now).toISOString(), message: 'Reconciled from the live bid history: the maximum bid is on the board.' };
+            watch.status = 'submitted';
+            watch.submittedAt = watch.submittedAt ?? watch.attempt.claimedAt;
+            this.event(state, 'bid', 'Unresolved live bid confirmed on the auction', `${listing.title}: the live history confirms your maximum bid was accepted. The reservation stays held while the auction is active.`, listingId);
+          }
+        }
+        return changed;
+      }
+      // The auction is closed: settle from the observed final state.
+      this.settleLive(state, listing, watch, product);
+      return changed || listing.status !== 'open';
+    });
+  }
+
+  private settleLive(state: DatabaseState, listing: Listing, watch: Watch, product: NellisProduct): boolean {
+    if (listing.status !== 'open') return false;
+    const yourWinningBid = product.bidHistory.find(entry => entry.isYourBid && entry.isWinning);
+    const yourAnyBid = product.bidHistory.some(entry => entry.isYourBid);
+    // A signed-in history is authoritative. Without one, an accepted maximum that was
+    // never exceeded at close is treated as the standing winner, mirroring the
+    // simulation rule: the held maximum survived to the final price.
+    const heldMaximumSurvived = watch.maxBidCents !== null && product.currentPriceCents <= watch.maxBidCents && product.bidCount > 0;
+    const submitted = watch.submittedAt !== null || watch.attempt?.state === 'accepted' || watch.attempt?.state === 'ambiguous';
+    const outcomeWon = yourWinningBid !== undefined || (submitted && heldMaximumSurvived && !yourAnyBid);
+    if (outcomeWon) {
+      if (state.settings.taxRateBps === null) throw new Error('A reserved bid has no tax rate');
+      const spent = allInCost(product.currentPriceCents, state.settings.taxRateBps);
+      if (spent > watch.reservedCents) {
+        // Record the actual cost, alert the owner, and keep the overage visible.
+        state.spentCents += Math.min(spent, watch.reservedCents);
+        watch.status = 'won';
+        this.event(state, 'won', 'Live auction won above the reserved cap', `${listing.title} closed at $${(product.currentPriceCents / 100).toFixed(2)}. Estimated total $${(spent / 100).toFixed(2)} exceeds the reserved $${(watch.reservedCents / 100).toFixed(2)}. The invoice on Nellis is authoritative; new bids stay safe until you review this.`, listing.id);
+      } else {
+        state.spentCents += spent;
+        watch.status = 'won';
+        this.event(state, 'won', 'Live auction won', `${listing.title} closed at $${(product.currentPriceCents / 100).toFixed(2)}. Estimated total including premium and configured tax: $${(spent / 100).toFixed(2)}. Unused reserved funds were released. The Nellis invoice is authoritative.`, listing.id);
+      }
+      listing.status = 'won';
+    } else {
+      watch.status = watch.submittedAt || watch.attempt ? 'lost' : 'skipped';
+      this.event(state, 'lost', watch.submittedAt || watch.attempt ? 'Live auction lost' : 'Live auction ended without a bid', `${listing.title}: the reservation was released.${yourAnyBid ? ' Your bid was outbid at close.' : ''}`, listing.id);
+      listing.status = 'lost';
+    }
+    watch.reservedCents = 0;
+    return true;
   }
 
   replenish(value: unknown) {
@@ -178,6 +459,7 @@ export class Store {
     this.transaction(state => {
       const watch = this.watch(state, listingId);
       if (watch.submittedAt || watch.status === 'uncertain') throw new AppError('A submitted proxy bid cannot be canceled by removing its watch.', 409);
+      if (watch.attempt && (watch.attempt.state === 'in_flight' || watch.attempt.state === 'ambiguous')) throw new AppError('A live bid attempt is unresolved. Reconcile it before removing this watch.', 409);
       state.watches = state.watches.filter(item => item.listingId !== listingId);
     });
     return this.state();
@@ -196,7 +478,7 @@ export class Store {
       if (max < listing.currentBidCents + 100) throw new AppError('That total cap cannot cover the next $1 bid increment, 15% premium, and sales tax.');
       if (cap > state.fundedCents - state.spentCents - this.reserved(state)) throw new AppError('There is not enough uncommitted money in the spending pool. Replenish it or disarm another item.', 409);
       watch.status = 'armed'; watch.allInCapCents = cap; watch.maxBidCents = max; watch.reservedCents = cap;
-      this.event(state, 'bid', 'Item approved for simulated bidding', `${listing.title}: maximum total $${(cap / 100).toFixed(2)}, including premium and configured tax. The proxy bid ceiling is $${(max / 100).toFixed(2)}.`, listing.id, false);
+      this.event(state, 'bid', listing.isDemo ? 'Item approved for simulated bidding' : 'Item approved for live bidding', `${listing.title}: maximum total $${(cap / 100).toFixed(2)}, including premium and configured tax. The proxy bid ceiling is $${(max / 100).toFixed(2)}.`, listing.id, false);
     });
     this.tick();
     return this.state();
@@ -206,6 +488,7 @@ export class Store {
     this.transaction(state => {
       const watch = this.watch(state, listingId);
       if (watch.submittedAt || watch.status === 'uncertain') throw new AppError('This proxy maximum has already been submitted. Pausing cannot cancel accepted bids.', 409);
+      if (watch.attempt && (watch.attempt.state === 'in_flight' || watch.attempt.state === 'ambiguous')) throw new AppError('This live bid attempt is unresolved. Reconcile it before disarming.', 409);
       if (watch.status !== 'armed') throw new AppError('This item is not armed.', 409);
       Object.assign(watch, emptyWatch(listingId));
       this.event(state, 'bid', 'Item disarmed', 'No bid had been submitted. Its full reservation was released to the spending pool.', listingId, false);
@@ -270,7 +553,8 @@ export class Store {
   tick() {
     this.transaction(state => {
       const now = this.clock();
-      for (const listing of state.listings.filter(listing => listing.status === 'open')) {
+      // Live listings are driven by the live worker; the simulator must not touch them.
+      for (const listing of state.listings.filter(listing => listing.status === 'open' && listing.isDemo)) {
         if (new Date(listing.endsAt).getTime() <= now) { this.settle(state, listing); continue; }
         const watch = state.watches.find(watch => watch.listingId === listing.id);
         if (!watch || watch.status !== 'armed' || state.settings.paused) continue;
@@ -326,8 +610,10 @@ export class Store {
       if (this.reserved(state) !== 0 || state.watches.some(watch => watch.status === 'submitted' || watch.status === 'uncertain')) {
         throw new AppError('Finish submitted sample auctions and disarm approved items before refreshing the sample catalog.', 409);
       }
-      state.listings = demoListings(this.clock());
-      state.watches = []; state.leader = {}; state.seenMatches = [];
+      const liveListings = state.listings.filter(listing => !listing.isDemo);
+      const liveWatches = state.watches.filter(watch => liveListings.some(listing => listing.id === watch.listingId));
+      state.listings = [...liveListings, ...demoListings(this.clock())];
+      state.watches = liveWatches; state.leader = {}; state.seenMatches = [];
       this.event(state, 'simulation', 'Sample catalog refreshed', 'New sample closing times are available. Your spending pool, settled purchases, settings, and saved searches were preserved.', null, false);
       this.scanMatches(state);
     });

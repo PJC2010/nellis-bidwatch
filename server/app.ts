@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import nodemailer from 'nodemailer';
 import { AppError } from './domain.js';
 import { Store } from './store.js';
+import { configFromEnv, NellisAccount, NellisClient, NellisHttp, RecaptchaTokenFactory, type NellisConfig } from './nellis.js';
 
 export interface SmtpConfig {
   host: string;
@@ -22,6 +23,8 @@ export interface AppOptions {
   smtp?: SmtpConfig | null;
   auth?: { username: string; password: string } | null;
   distPath?: string;
+  /** Live-mode configuration. Absent or enabled=false keeps simulation-only behavior. */
+  live?: { config: NellisConfig } | null;
 }
 
 function equal(left: string, right: string) {
@@ -32,8 +35,21 @@ function equal(left: string, right: string) {
 export function createApp(options: AppOptions = {}) {
   const app = express();
   app.disable('x-powered-by');
-  const store = new Store(options.dbPath ?? resolve('data/bidwatch.sqlite'), { now: options.now, smtpReady: !!options.smtp });
+  const liveConfig = options.live?.config ?? null;
+  const store = new Store(options.dbPath ?? resolve('data/bidwatch.sqlite'), {
+    now: options.now,
+    smtpReady: !!options.smtp,
+    live: liveConfig ? { enabled: true, accountEmail: liveConfig.email, dryRun: liveConfig.dryRun } : undefined,
+  });
   app.locals.store = store;
+
+  // Live Nellis infrastructure. Everything here is inert unless NELLIS_MODE=live.
+  const liveClient = liveConfig ? new NellisClient(liveConfig, new NellisHttp(liveConfig)) : null;
+  const liveAccount = liveClient ? new NellisAccount(liveClient) : null;
+  const recaptcha = liveConfig ? new RecaptchaTokenFactory(liveConfig) : null;
+  const liveState = store.readLive();
+  if (liveClient && liveState.sessionCookies) liveAccount?.restoreCookies(liveState.sessionCookies);
+  app.locals.live = { client: liveClient, account: liveAccount, recaptcha };
 
   app.use((_req, res, next) => {
     res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-store' });
@@ -77,7 +93,11 @@ export function createApp(options: AppOptions = {}) {
   app.use(express.json({ limit: '32kb' }));
 
   const action = (callback: (req: express.Request) => unknown): RequestHandler => (req, res, next) => {
-    try { res.json(callback(req)); } catch (error) { next(error); }
+    try {
+      const result = callback(req);
+      if (result instanceof Promise) result.then(value => res.json(value), next);
+      else res.json(result);
+    } catch (error) { next(error); }
   };
   const id = (req: express.Request) => String(req.params.listingId);
   app.get('/api/state', action(() => store.state()));
@@ -91,6 +111,52 @@ export function createApp(options: AppOptions = {}) {
   app.delete('/api/searches/:id', action(req => store.removeSearch(String(req.params.id))));
   app.post('/api/simulation/reset', action(() => store.resetSimulation()));
   app.post('/api/simulation/:listingId', action(req => store.simulate(id(req), req.body?.action)));
+
+  // ---- Live Nellis routes. All are inert unless NELLIS_MODE=live. ----
+  const requireLive = () => {
+    if (!liveClient) throw new AppError('Live mode is not enabled. Set NELLIS_MODE=live and restart to connect to nellisauction.com.', 409);
+    return liveClient;
+  };
+  app.post('/api/live/search', action(async req => {
+    const client = requireLive();
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 200) : '';
+    const locationNames = Array.isArray(req.body?.locationNames) ? req.body.locationNames.slice(0, 10).map((name: unknown) => String(name)) : undefined;
+    const hits = await client.search(query, { hitsPerPage: 36, locationNames });
+    return { hits };
+  }));
+  app.post('/api/live/add', action(async req => {
+    const client = requireLive();
+    const productId = String(req.body?.productId ?? '').replace(/[^0-9]/g, '').slice(0, 20);
+    if (!productId) throw new AppError('Provide a live Nellis product id.', 400);
+    const product = await client.fetchProduct(productId);
+    const listing = store.upsertLiveListing(product);
+    store.addWatch(listing.id);
+    return store.state();
+  }));
+  app.post('/api/live/connect', action(async () => {
+    const client = requireLive();
+    if (!liveAccount) throw new AppError('Live mode is not enabled.', 409);
+    const token = client.config.dryRun ? null : await recaptcha?.token('login') ?? null;
+    const outcome = await liveAccount.login(token);
+    store.setLiveAccount({
+      accountEmail: outcome.ok ? client.config.email : store.readLive().accountEmail,
+      accountConnected: outcome.ok,
+      sessionCookies: outcome.ok ? liveAccount.serializeCookies() : store.readLive().sessionCookies,
+      lastError: outcome.ok ? null : outcome.message,
+    });
+    if (outcome.ok) store.markLiveSynced();
+    return store.state();
+  }));
+  app.post('/api/live/disconnect', action(() => {
+    requireLive();
+    store.setLiveAccount({ accountEmail: null, accountConnected: false, sessionCookies: null, lastError: null });
+    return store.state();
+  }));
+  app.post('/api/live/stop', action(req => {
+    requireLive();
+    const stopped = req.body?.stopped !== false;
+    return store.setLiveStopped(stopped);
+  }));
   app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 
   const dist = options.distPath ?? resolve('dist');
@@ -140,6 +206,61 @@ export function createApp(options: AppOptions = {}) {
     };
     run(); timer = setInterval(run, 1000); timer.unref();
   }
-  app.locals.close = () => { stopped = true; if (timer) clearInterval(timer); transporter?.close(); store.close(); };
+
+  // ---- Live worker. Network waits stay outside store transactions. ----
+  let liveBusy = false;
+  let liveTimer: ReturnType<typeof setInterval> | undefined;
+  let loginAttempted = false;
+  const liveSyncOnce = async () => {
+    if (stopped || liveBusy || !liveClient || !liveAccount) return;
+    liveBusy = true;
+    try {
+      // One automatic sign-in per process start when credentials exist and no session is stored.
+      const persisted = store.readLive();
+      if (!loginAttempted && liveClient.config.email && liveClient.config.password && !liveClient.config.dryRun && !persisted.sessionCookies) {
+        loginAttempted = true;
+        const token = await recaptcha?.token('login') ?? null;
+        const outcome = await liveAccount.login(token);
+        store.setLiveAccount({ accountEmail: outcome.ok ? liveClient.config.email : liveClient.config.email, accountConnected: outcome.ok, sessionCookies: outcome.ok ? liveAccount.serializeCookies() : null, lastError: outcome.ok ? null : outcome.message });
+        if (!outcome.ok) console.error(`Bidwatch could not sign in to Nellis: ${outcome.message}`);
+      }
+      const targets = store.liveSyncTargets();
+      for (const target of targets) {
+        if (stopped) break;
+        let product;
+        try {
+          product = await liveClient.fetchProduct(target.productId);
+        } catch (error) {
+          store.markLiveError((error as Error).message);
+          continue;
+        }
+        store.applyLiveProduct(target.listingId, product);
+        // Observe first; only an armed, unpaused, un-stopped lot inside its window submits.
+        if (target.watchStatus !== 'armed') continue;
+        const attempt = store.claimLiveAttempt(target.listingId);
+        if (!attempt?.productId) continue;
+        if (liveClient.config.dryRun) {
+          store.resolveLiveAttempt(attempt.id, 'accepted', `Dry run: would have submitted a $${(attempt.amountCents / 100).toFixed(2)} maximum bid. No request was sent.`);
+          continue;
+        }
+        const token = await recaptcha?.token('place_bid') ?? null;
+        const result = await liveAccount.placeBid(attempt.productId, attempt.amountCents / 100, token);
+        store.resolveLiveAttempt(attempt.id, result.outcome, result.message);
+        if (result.outcome !== 'accepted') store.setLiveAccount({ accountEmail: store.readLive().accountEmail, accountConnected: store.readLive().accountConnected, lastError: result.outcome === 'ambiguous' ? result.message : store.readLive().lastError });
+      }
+      store.markLiveSynced();
+    } catch (error) {
+      store.markLiveError(`Live worker error: ${(error as Error).message}`);
+    } finally {
+      liveBusy = false;
+    }
+  };
+  app.locals.liveSync = liveSyncOnce;
+  if (options.startWorker !== false && liveClient) {
+    void liveSyncOnce();
+    liveTimer = setInterval(() => void liveSyncOnce(), 10_000);
+    liveTimer.unref();
+  }
+  app.locals.close = () => { stopped = true; if (timer) clearInterval(timer); if (liveTimer) clearInterval(liveTimer); void recaptcha?.close(); transporter?.close(); store.close(); };
   return app;
 }
